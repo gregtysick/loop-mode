@@ -10,7 +10,9 @@ Loop Mode is a native-first workflow for preparing, executing and verifying dura
 
 It is **not another execution engine**. The underlying runtime already knows how to continue a goal. Loop Mode improves the objective, verification, recovery decisions and visibility around that capability.
 
-> **Development status — December 2026:** The Codex workflow has passed scoped internal functional qualification, including native activation, automatic continuation and supported same-goal recovery. This public repository starts as a documentation-first portfolio project, not an installable monitor or packaged public skill. Practical efficiency and unattended recovery remain under development.
+> **Development status — December 2026:** The Codex workflow has passed scoped internal functional qualification, including native activation, automatic continuation and supported same-goal recovery. This local branch contains an unreleased Loop Monitor candidate; independent review and public release remain pending. Practical efficiency and unattended recovery remain under development.
+
+For local candidate setup and limitations, see [Loop Monitor instructions](docs/monitor-candidate.md). This candidate requires Python with Tkinter and has no installer.
 
 ## The problem
 

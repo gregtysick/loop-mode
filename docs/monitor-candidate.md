@@ -1,0 +1,11 @@
+# Loop Monitor local candidate
+
+This is a local, unreleased Phase 2A candidate. It observes a Codex native goal; it does not start, pause, resume or control one. Python 3 with Tkinter is required. It makes no model or network calls.
+
+Run `python loop_monitor.py --list` to see native thread IDs and states without displaying objectives. Run `python loop_monitor.py --thread THREAD_ID`, or run `python loop_monitor.py` and enter the native thread ID. While open, it can attach automatically only when exactly one active native goal includes the explicit `[Loop Mode]` marker in its objective. Multiple eligible goals require manual selection. This marker is a deliberately conservative convention and is not added to existing goals automatically. Closed-app automatic startup is not supported.
+
+The read-only SQLite adapter supports the observed Codex `goals_1.sqlite` schema; it fails closed when columns change. No writes are made to runtime storage. The display shows native goal status, reported goal tokens and budget, reported goal execution time, native update age and an observation-time chart. The update-age label describes a timestamp, not proof that the goal has stalled. A budget is a continuation threshold, not a hard spending limit. Session counters, milestones, blockers and repairs are unavailable in this adapter. An inaccessible or missing source is shown as unavailable.
+
+Local history and deterministic terminal summaries are stored under the current user's local application data in `LoopMonitor`; goal objectives and raw logs are not copied. History contains goal/thread IDs and usage metadata and should be treated as private. Closing the window leaves the native goal untouched; reopening can reconnect using its thread ID. One monitor window is allowed per Windows user session. No autostart, service, installer or production workflow modification is included.
+
+Run focused tests with `python -m unittest -v`. Auto-detection relies on an explicit marker rather than assuming every native goal uses Loop Mode. A future supported native interface or changed schema may require an adapter update. Independent technical review and acceptance must be recorded separately before calling this candidate accepted.
