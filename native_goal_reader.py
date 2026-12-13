@@ -60,7 +60,13 @@ def read_goal(thread_id, timeout=12):
                 proc.wait(timeout=2)
             except (OSError, subprocess.TimeoutExpired):
                 proc.terminate()
-                try: proc.wait(timeout=2)
-                except subprocess.TimeoutExpired: proc.kill(); proc.wait()
+                try:
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=2)
+                    except (OSError, subprocess.TimeoutExpired):
+                        pass
             finally:
                 if proc.stdout: proc.stdout.close()

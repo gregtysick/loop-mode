@@ -1,4 +1,6 @@
 import json
+import io
+import subprocess
 from contextlib import closing
 from pathlib import Path
 import sqlite3
@@ -397,6 +399,60 @@ class ObserverTests(unittest.TestCase):
         path = m.append_sample(row, self.path.parent)
         m.append_sample({**row, 'updated_at_ms': row['updated_at_ms'] + 1000, 'sampled_at': 2}, self.path.parent)
         self.assertEqual(len(m.load_history(path)), 1)
+
+    def test_new_marked_goal_seen_paused_attaches_when_first_active(self):
+        base = dict(thread_id='old', goal_id='g-old', status='active', eligible=True,
+                    token_budget=None, tokens_used=5, time_used_seconds=1,
+                    created_at_ms=1000, updated_at_ms=1000)
+        staged = dict(base, thread_id='new', goal_id='g-new', status='paused')
+        root=m.tk.Tk();root.withdraw();real_append=m.append_sample
+        try:
+            with mock.patch.object(m, 'WAIT_FILE', self.path.parent / 'waits.json'), \
+                 mock.patch.object(m, 'read_goals', return_value=([base, staged], None)) as reader, \
+                 mock.patch.object(m, 'read_titles', return_value={}), \
+                 mock.patch.object(m.Monitor, 'check_quota'), \
+                 mock.patch.object(m, 'append_sample', side_effect=lambda x: real_append(x, self.path.parent)):
+                window=m.Monitor(root, 'old')
+                reader.return_value=([base, {**staged, 'status':'active'}], None)
+                window.poll()
+                self.assertEqual(window.current, 'new')
+                root.after_cancel(window.timer)
+        finally:
+            root.destroy()
+
+    def test_failed_reader_workers_reset_flags_and_report_unavailable(self):
+        window = object.__new__(m.Monitor)
+        window.quota_running=False;window.quota_next=0;window.quota_data={'old':True};window.quota_error_at=0
+        window.current='thread';window.fallback_running=False;window.fallback_thread=None
+        window.fallback_data={'old':True};window.fallback_next=0
+        class ImmediateThread:
+            def __init__(self, target, daemon): self.target=target
+            def start(self): self.target()
+        with mock.patch.object(m.threading, 'Thread', ImmediateThread), \
+             mock.patch.object(m.time, 'time', return_value=100), \
+             mock.patch.object(m.quota_reader, 'read_local_quota', side_effect=RuntimeError('reader failed')), \
+             mock.patch.object(m.native_goal_reader, 'read_goal', side_effect=RuntimeError('reader failed')):
+            window.check_quota();window.check_native_fallback()
+        self.assertFalse(window.quota_running);self.assertIsNone(window.quota_data)
+        self.assertEqual(window.quota_error_at, 100)
+        self.assertFalse(window.fallback_running);self.assertIsNone(window.fallback_data)
+
+    def test_reader_cleanup_bounds_post_kill_wait(self):
+        goal = dict(threadId='t', status='active', tokensUsed=1, timeUsedSeconds=2, updatedAt=3)
+        streams = [
+            (quota_reader, [dict(id=1,result={}), dict(id=2,result={'account':{}}),
+                            dict(id=3,result={'rateLimits':{}})], lambda: quota_reader.read_local_quota()),
+            (native_goal_reader, [dict(id=1,result={'userAgent':'codex/0.170.0'}),
+                                  dict(id=2,result={'goal':goal})], lambda: native_goal_reader.read_goal('t')),
+        ]
+        for module, responses, call in streams:
+            proc=mock.Mock();proc.stdin=io.StringIO()
+            proc.stdout=io.StringIO(''.join(json.dumps(x)+'\n' for x in responses))
+            proc.wait.side_effect=subprocess.TimeoutExpired('fixture',2)
+            with mock.patch.object(module.subprocess, 'Popen', return_value=proc):
+                self.assertIsNotNone(call())
+            proc.terminate.assert_called_once();proc.kill.assert_called_once()
+            self.assertEqual(proc.wait.call_count, 3)
 
     def test_stale_label_does_not_change_native_status(self):
         self.assertEqual(m.freshness(1000, 122), (121, 'stale timestamp'))

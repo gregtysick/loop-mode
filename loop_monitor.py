@@ -229,11 +229,14 @@ class Monitor:
         self.quota_running = True
         self.quota_next = time.time() + 300
         def worker():
-            data = quota_reader.read_local_quota()
-            self.quota_data = data
-            if data is None:
-                self.quota_error_at = time.time()
-            self.quota_running = False
+            try:
+                self.quota_data = quota_reader.read_local_quota()
+            except Exception:
+                self.quota_data = None
+            finally:
+                if self.quota_data is None:
+                    self.quota_error_at = time.time()
+                self.quota_running = False
         threading.Thread(target=worker, daemon=True).start()
 
     def update_quota_waits(self, rows, accounts, read_error):
@@ -294,10 +297,14 @@ class Monitor:
         self.fallback_running = True
         self.fallback_next = time.time() + 60
         def worker():
-            value = native_goal_reader.read_goal(target)
-            if self.fallback_thread == target:
-                self.fallback_data = value
-            self.fallback_running = False
+            try:
+                value = native_goal_reader.read_goal(target)
+            except Exception:
+                value = None
+            finally:
+                if self.fallback_thread == target:
+                    self.fallback_data = value
+                self.fallback_running = False
         threading.Thread(target=worker, daemon=True).start()
 
     def select_thread(self, _event=None):
@@ -332,7 +339,7 @@ class Monitor:
             elif len(new_marked) > 1 or (not self.current and len(eligible) > 1):
                 ambiguous_new = True
                 self.message.set('Multiple marked goals found; choose a thread to attach.')
-            self.seen_goals.update(r['goal_id'] for r in rows)
+            self.seen_goals.update(r['goal_id'] for r in eligible)
             self.inventory_ready = True
             self.selection.set(next((label for label, tid in items if tid == self.current), ''))
         row = next((r for r in rows if r['thread_id'] == self.current), None)
