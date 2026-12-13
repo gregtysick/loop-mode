@@ -15,6 +15,7 @@ import quota_wait
 import learning
 import monitor_config
 import native_goal_reader
+import session_usage
 import launch_monitor
 import staged_workflow
 
@@ -134,6 +135,7 @@ class ObserverTests(unittest.TestCase):
                  mock.patch.object(m, 'read_goals', return_value=(rows, None)) as reader, \
                  mock.patch.object(m, 'read_titles', return_value={'first': 'One', 'second': 'Two'}), \
                  mock.patch.object(m.Monitor, 'check_quota'), \
+                 mock.patch.object(m.session_usage, 'read_usage', return_value=None), \
                  mock.patch.object(m.Monitor, 'check_native_fallback'), \
                  mock.patch.object(m, 'append_sample', side_effect=lambda sample: real_append(sample, self.path.parent)):
                 window = m.Monitor(root, 'first')
@@ -251,6 +253,7 @@ class ObserverTests(unittest.TestCase):
                  mock.patch.object(m, 'read_titles', return_value={'t': 'Example'}), \
                  mock.patch.object(m, 'read_thread_accounts', return_value={'t': 'a'}), \
                  mock.patch.object(m.Monitor, 'check_quota'), \
+                 mock.patch.object(m.session_usage, 'read_usage', return_value=None), \
                  mock.patch.object(m.Monitor, 'check_native_fallback'), \
                  mock.patch.object(m, 'append_sample', side_effect=lambda x: real_append(x, self.path.parent)), \
                  mock.patch.object(m, 'write_terminal_packet', side_effect=lambda x: real_packet(x, self.path.parent)), \
@@ -323,6 +326,7 @@ class ObserverTests(unittest.TestCase):
                  mock.patch.object(m, 'read_titles', return_value={}), \
                  mock.patch.object(m, 'read_thread_accounts', return_value={'t':'a'}), \
                  mock.patch.object(m.threading, 'Thread') as worker, \
+                 mock.patch.object(m.session_usage, 'read_usage', return_value=None), \
                  mock.patch.object(m, 'append_sample', side_effect=lambda x: real_append(x, self.path.parent)), \
                  mock.patch.object(m, 'write_terminal_packet', side_effect=lambda x: real_packet(x, self.path.parent)), \
                  mock.patch.object(m.time, 'time', return_value=100):
@@ -344,6 +348,7 @@ class ObserverTests(unittest.TestCase):
                  mock.patch.object(m, 'read_goals', return_value=([base], None)) as reader, \
                  mock.patch.object(m, 'read_titles', return_value={}), \
                  mock.patch.object(m.Monitor, 'check_quota'), \
+                 mock.patch.object(m.session_usage, 'read_usage', return_value=None), \
                  mock.patch.object(m.Monitor, 'check_native_fallback'), \
                  mock.patch.object(m, 'append_sample', side_effect=lambda x: real_append(x, self.path.parent)):
                 window=m.Monitor(root, 'old')
@@ -411,6 +416,7 @@ class ObserverTests(unittest.TestCase):
                  mock.patch.object(m, 'read_goals', return_value=([base, staged], None)) as reader, \
                  mock.patch.object(m, 'read_titles', return_value={}), \
                  mock.patch.object(m.Monitor, 'check_quota'), \
+                 mock.patch.object(m.session_usage, 'read_usage', return_value=None), \
                  mock.patch.object(m, 'append_sample', side_effect=lambda x: real_append(x, self.path.parent)):
                 window=m.Monitor(root, 'old')
                 reader.return_value=([base, {**staged, 'status':'active'}], None)
@@ -453,6 +459,35 @@ class ObserverTests(unittest.TestCase):
                 self.assertIsNotNone(call())
             proc.terminate.assert_called_once();proc.kill.assert_called_once()
             self.assertEqual(proc.wait.call_count, 3)
+
+    def test_session_usage_reads_only_minimal_matching_event_and_fails_closed(self):
+        root = self.path.parent / 'codex'; sessions = root / 'sessions'; sessions.mkdir(parents=True)
+        log = sessions / 'fixture.jsonl'
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute('CREATE TABLE threads (id TEXT, rollout_path TEXT)')
+            db.execute('INSERT INTO threads VALUES (?,?)', ('thread', str(log)))
+        counts = dict(input_tokens=100, cached_input_tokens=20, output_tokens=10,
+                      reasoning_output_tokens=3, total_tokens=110)
+        event = dict(type='event_msg', timestamp='2026-12-13T00:00:00Z',
+                     payload=dict(type='token_count', info=dict(total_token_usage=counts)))
+        log.write_text(json.dumps({'type':'response_item','payload':{'text':'private message'}})+'\n'+json.dumps(event)+'\n',encoding='utf8')
+        result = session_usage.read_usage('thread', self.path, root)
+        self.assertEqual(result['total_tokens'], 110)
+        self.assertIsNone(result['cache_write_input_tokens'])
+        self.assertNotIn('private message', str(result))
+        self.assertIsNone(session_usage.read_usage('missing', self.path, root))
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute('UPDATE threads SET rollout_path=?', (str(self.path),))
+        self.assertIsNone(session_usage.read_usage('thread', self.path, root))
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute('UPDATE threads SET rollout_path=?', (str(log),))
+        log.write_text(json.dumps({**event, 'payload':{'type':'token_count','info':{'total_token_usage':{'total_tokens':2}}}}),encoding='utf8')
+        self.assertIsNone(session_usage.read_usage('thread', self.path, root))
+        log.write_text('x' * 300000 + '\n' + json.dumps(event) + '\n', encoding='utf8')
+        self.assertEqual(session_usage.read_usage('thread', self.path, root)['total_tokens'], 110)
+        bad = {**event, 'payload': {'type': 'token_count', 'info': {'total_token_usage': {'total_tokens': 2}}}}
+        log.write_text(json.dumps(event) + '\n' + json.dumps(bad) + '\n', encoding='utf8')
+        self.assertIsNone(session_usage.read_usage('thread', self.path, root))
 
     def test_stale_label_does_not_change_native_status(self):
         self.assertEqual(m.freshness(1000, 122), (121, 'stale timestamp'))

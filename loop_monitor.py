@@ -16,6 +16,7 @@ import quota_wait
 import learning
 import monitor_config
 import native_goal_reader
+import session_usage
 import tkinter as tk
 from tkinter import ttk
 
@@ -146,7 +147,7 @@ def summary(samples):
             f"Reported goal tokens: {last['tokens_used']} "
             f"(change since first observation: {last['tokens_used'] - first['tokens_used']})\n"
             f"First/last observations (Unix seconds): {first['sampled_at']:.0f} / {last['sampled_at']:.0f}\n"
-            'Milestones, blockers, repairs and session usage: unavailable from this adapter.\n')
+            'Milestones, blockers and repairs: unavailable from native goal adapter. Session tokens are separately reported when available.\n')
 
 
 def write_terminal_packet(samples, directory=DATA):
@@ -182,7 +183,8 @@ class Monitor:
         self.thread = tk.StringVar(value=thread)
         self.message = tk.StringVar(value='Enter a thread ID, or wait for an explicitly marked Loop Mode goal.')
         self.details = tk.StringVar(value='Waiting for a goal')
-        self.evidence = tk.StringVar(value='Milestones, blockers, repairs and session usage: unavailable')
+        self.evidence = tk.StringVar(value='Milestones, blockers and repairs: unavailable')
+        self.session_usage = tk.StringVar(value='Session usage: unavailable')
         self.current = thread.strip() or None
         self.last_error = None
         self.choices = {}
@@ -214,6 +216,7 @@ class Monitor:
         self.canvas = tk.Canvas(frame, height=175, background='#f8fafc', highlightthickness=1, highlightbackground='#ccd5df')
         self.canvas.pack(fill='both', expand=True, pady=8)
         ttk.Label(frame, textvariable=self.evidence, wraplength=460).pack(anchor='w')
+        ttk.Label(frame, textvariable=self.session_usage, wraplength=460).pack(anchor='w')
         ttk.Label(frame, textvariable=self.quota, wraplength=460).pack(anchor='w')
         ttk.Label(frame, textvariable=self.wait_message, wraplength=460).pack(anchor='w')
         ttk.Label(frame, text='Read-only observer • closing this window does not stop the goal').pack(anchor='w', pady=(7, 0))
@@ -343,6 +346,12 @@ class Monitor:
             self.inventory_ready = True
             self.selection.set(next((label for label, tid in items if tid == self.current), ''))
         row = next((r for r in rows if r['thread_id'] == self.current), None)
+        usage = session_usage.read_usage(self.current, THREADS, Path.home() / '.codex') if self.current else None
+        if usage:
+            cache_write = f"{usage['cache_write_input_tokens']:,}" if usage['cache_write_input_tokens'] is not None else 'unknown'
+            self.session_usage.set(f"Session token event: total {usage['total_tokens']:,}; input {usage['input_tokens']:,}; cached {usage['cached_input_tokens']:,}; cache write {cache_write}; output {usage['output_tokens']:,}; reasoning output {usage['reasoning_output_tokens']:,}; time {usage['event_time'] or 'unknown'}")
+        else:
+            self.session_usage.set('Session token event: unavailable')
         if error or (self.current and not row):
             # Native fallback is read-only and only for an explicit selected thread.
             # A missing row is not completion and can be checked without manufacturing an ID.
