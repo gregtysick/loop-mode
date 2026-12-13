@@ -14,6 +14,8 @@ import threading
 import quota_reader
 import quota_wait
 import learning
+import monitor_config
+import native_goal_reader
 import tkinter as tk
 from tkinter import ttk
 
@@ -114,7 +116,7 @@ def append_sample(sample, directory=DATA):
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / ('history-' + local_key(sample['goal_id']) + '.jsonl')
-    key = ('status', 'token_budget', 'tokens_used', 'time_used_seconds', 'updated_at_ms')
+    key = ('status', 'token_budget', 'tokens_used', 'time_used_seconds')
     previous = load_history(path)
     if previous is None:
         raise OSError('history unavailable or invalid')
@@ -159,7 +161,7 @@ def write_terminal_packet(samples, directory=DATA):
     try:
         events = learning.read_events(learning.event_path(directory, sample['goal_id']))
         with path.open('x', encoding='utf-8') as f:
-            f.write('Observed state transition; no completion inferred.\n' + summary(samples[:transition + 1]))
+            f.write('Observed hold or completion transition; no completion inferred.\n' + summary(samples[:transition + 1]))
             f.write('Explicit checkpoint evidence: ' + ('unavailable' if events is None else str(len(events)) + ' event(s)') + '\n')
             f.write(learning.assess(events) + '\n')
             for event in (events or [])[-10:]:
@@ -172,6 +174,7 @@ def write_terminal_packet(samples, directory=DATA):
 class Monitor:
     def __init__(self, root, thread=''):
         self.root = root
+        self.config = monitor_config.read_config()
         self.root.title('Loop Monitor')
         self.root.geometry('540x560')
         self.root.minsize(490, 480)
@@ -183,9 +186,15 @@ class Monitor:
         self.current = thread.strip() or None
         self.last_error = None
         self.choices = {}
+        self.seen_goals = set()
+        self.inventory_ready = False
         self.selection = tk.StringVar()
         self.quota = tk.StringVar(value='Local account quota: checking; thread binding unverified')
         self.quota_data = None
+        self.fallback_data = None
+        self.fallback_thread = None
+        self.fallback_next = 0
+        self.fallback_running = False
         self.quota_running = False
         self.quota_next = 0
         self.quota_error_at = 0
@@ -231,11 +240,12 @@ class Monitor:
         if self.waits is None:
             return  # Corrupt or unreadable state is never silently replaced.
         now = time.time()
-        updated = quota_wait.reconcile_observed_waits(self.waits, self.quota_data, now)
+        updated = quota_wait.reconcile_observed_waits(self.waits, self.quota_data, now, self.config['grace_seconds'], self.config['fallback_seconds'])
         if not read_error:
-            updated = quota_wait.observe_quota_waits(updated, rows, accounts, self.quota_data, now)
+            updated = quota_wait.reconcile_native_status(updated, rows)
+            updated = quota_wait.observe_quota_waits(updated, rows, accounts, self.quota_data, now, self.config['grace_seconds'], self.config['fallback_seconds'])
         if self.quota_error_at:
-            updated = [({**quota_wait.schedule_wait(w, [], self.quota_error_at, error=True),
+            updated = [({**quota_wait.schedule_wait(w, [], self.quota_error_at, error=True, fallback=self.config['fallback_seconds']),
                          'last_error': self.quota_error_at} if w.get('observe_only') is True
                          and w.get('next_check') is not None and w['next_check'] <= self.quota_error_at
                          and w.get('last_error', 0) < self.quota_error_at else w) for w in updated]
@@ -256,17 +266,39 @@ class Monitor:
             last_text = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(last)) if last else 'unknown'
             elapsed = max(0, int(now - selected.get('wait_started', now)))
             self.wait_message.set(f'Account quota observation: {state}; goal/model link unverified; next check {next_text}; last verified {last_text}; wait {elapsed}s. Manual recovery only.')
-            active = any(r.get('status') == 'active'
-                         and accounts.get(r.get('thread_id')) == selected.get('account_key') for r in rows)
+        else:
+            self.wait_message.set('Quota wait observation: none')
+        # A persisted wait remains scheduled even when its thread is not selected.
+        account = self.quota_data.get('account_key') if self.quota_data else None
+        if not account:
+            known_accounts = {w.get('account_key') for w in self.waits if w.get('observe_only') is True and w.get('account_key')}
+            account = next(iter(known_accounts)) if len(known_accounts) == 1 else None
+        if account:
+            active = any(r.get('status') == 'active' and accounts.get(r.get('thread_id')) == account for r in rows)
             account_checks = [w['next_check'] for w in self.waits
-                              if w.get('account_key') == selected.get('account_key')
+                              if w.get('account_key') == account and w.get('observe_only') is True
                               and isinstance(w.get('next_check'), (int, float))]
             if not self.quota_running and account_checks and not active:
                 self.quota_next = min(account_checks)
             elif active and self.quota_next > now + 300:
                 self.quota_next = now + 300
-        else:
-            self.wait_message.set('Quota wait observation: none')
+
+    def check_native_fallback(self):
+        target = self.current
+        if not target or self.fallback_running:
+            return
+        if target != self.fallback_thread:
+            self.fallback_thread, self.fallback_data, self.fallback_next = target, None, 0
+        if time.time() < self.fallback_next:
+            return
+        self.fallback_running = True
+        self.fallback_next = time.time() + 60
+        def worker():
+            value = native_goal_reader.read_goal(target)
+            if self.fallback_thread == target:
+                self.fallback_data = value
+            self.fallback_running = False
+        threading.Thread(target=worker, daemon=True).start()
 
     def select_thread(self, _event=None):
         selected = self.choices.get(self.selection.get())
@@ -277,27 +309,47 @@ class Monitor:
     def poll(self):
         if hasattr(self, 'timer'):
             self.root.after_cancel(self.timer)
-        self.check_quota()
         rows, error = read_goals()
         accounts = read_thread_accounts() if (self.quota_data or self.waits) else {}
-        self.quota.set(quota_reader.quota_message(self.quota_data, thread_account=accounts.get(self.current)))
         self.update_quota_waits(rows, accounts, error)
+        self.check_quota()
+        self.quota.set(quota_reader.quota_message(self.quota_data, warn=self.config['warn_percent'], thread_account=accounts.get(self.current)))
         if not error:
             items = inventory(rows, read_titles())
             self.choices = dict(items)
             self.selector['values'] = [label for label, _ in items]
             selected_label = next((label for label, tid in items if tid == self.current), '')
             self.selection.set(selected_label)
-        if not self.current and not self.thread.get().strip() and not error:
+        ambiguous_new = False
+        if not error:
             eligible = [r for r in rows if r['eligible'] and r['status'] == 'active']
-            if len(eligible) == 1:
+            new_marked = [r for r in eligible if r['goal_id'] not in self.seen_goals] if self.inventory_ready else []
+            if self.current and len(new_marked) == 1:
+                # A new explicitly marked goal is an opt-in attachment request.
+                self.current = new_marked[0]['thread_id']; self.thread.set(self.current)
+            elif not self.current and not self.thread.get().strip() and len(eligible) == 1:
                 self.current = eligible[0]['thread_id']; self.thread.set(self.current)
-            elif len(eligible) > 1:
-                self.message.set('Multiple marked goals found; enter a thread ID to attach.')
+            elif len(new_marked) > 1 or (not self.current and len(eligible) > 1):
+                ambiguous_new = True
+                self.message.set('Multiple marked goals found; choose a thread to attach.')
+            self.seen_goals.update(r['goal_id'] for r in rows)
+            self.inventory_ready = True
+            self.selection.set(next((label for label, tid in items if tid == self.current), ''))
         row = next((r for r in rows if r['thread_id'] == self.current), None)
         if error or (self.current and not row):
-            self.message.set(error or 'Goal no longer available; completion is unknown')
-            self.details.set('Native state and usage unavailable; previous values cleared')
+            # Native fallback is read-only and only for an explicit selected thread.
+            # A missing row is not completion and can be checked without manufacturing an ID.
+            self.check_native_fallback()
+            fallback = self.fallback_data if self.fallback_thread == self.current else None
+            if fallback and 0 <= time.time() - fallback['sampled_at'] <= 120:
+                self.message.set('Native read-only fallback • goal ID unavailable; history and recovery disabled')
+                budget = fallback['token_budget'] if fallback['token_budget'] is not None else 'unavailable'
+                age = max(0, int(time.time() - fallback['sampled_at']))
+                self.details.set(f"Native state: {fallback['status']} | Goal tokens: {fallback['tokens_used']} / {budget}\n"
+                                 f"Goal time: {fallback['time_used_seconds']} s | Codex {fallback['version']} | sampled {age}s ago")
+            else:
+                self.message.set(error or 'Goal no longer available; completion is unknown')
+                self.details.set('Native state and usage unavailable; previous values cleared')
             self.canvas.delete('all')
         elif row:
             row['sampled_at'] = time.time()
@@ -307,7 +359,8 @@ class Monitor:
                 if row['status'] in TERMINAL:
                     write_terminal_packet(samples)
                 self.draw(samples)
-                self.message.set('Attached • last sample ' + time.strftime('%H:%M:%S'))
+                self.message.set(('Multiple new marked goals; choose a thread. ' if ambiguous_new else '') +
+                                 'Attached • last sample ' + time.strftime('%H:%M:%S'))
             except OSError:
                 self.message.set('Attached • local history unavailable')
             age, freshness_label = freshness(row['updated_at_ms'], time.time())
@@ -335,6 +388,22 @@ class Monitor:
         c.create_text(w-8, h-5, anchor='se', text=time.strftime('%H:%M:%S', time.localtime(end)))
 
 
+
+def create_windows_mutex(name='Local\\LoopMonitor'):
+    """Return a correctly sized Win32 handle and reliable already-exists result."""
+    import ctypes
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel.CreateMutexW.argtypes = (ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p)
+    kernel.CreateMutexW.restype = ctypes.c_void_p
+    kernel.CloseHandle.argtypes = (ctypes.c_void_p,)
+    kernel.CloseHandle.restype = ctypes.c_int
+    ctypes.set_last_error(0)
+    handle = kernel.CreateMutexW(None, False, name)
+    error = ctypes.get_last_error()
+    if not handle:
+        raise OSError(error, 'Cannot create Loop Monitor mutex')
+    return kernel, handle, error == 183
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--thread', default='', help='Native thread ID to observe')
@@ -349,14 +418,20 @@ def main():
         return 0
     # Windows named mutex is held only for this process; no stale lock files.
     mutex = None
+    kernel = None
     if sys.platform == 'win32':
-        import ctypes
-        mutex = ctypes.windll.kernel32.CreateMutexW(None, False, 'Local\\LoopMonitor')
-        if ctypes.windll.kernel32.GetLastError() == 183:
+        try:
+            kernel, mutex, exists = create_windows_mutex()
+        except OSError as exc:
+            print(str(exc), file=sys.stderr); return 1
+        if exists:
+            kernel.CloseHandle(mutex)
             print('Loop Monitor is already running.', file=sys.stderr); return 1
-    root = tk.Tk(); Monitor(root, args.thread); root.mainloop()
-    if mutex:
-        ctypes.windll.kernel32.CloseHandle(mutex)
+    try:
+        root = tk.Tk(); Monitor(root, args.thread); root.mainloop()
+    finally:
+        if mutex:
+            kernel.CloseHandle(mutex)
     return 0
 
 

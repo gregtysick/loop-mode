@@ -3,12 +3,16 @@ from contextlib import closing
 from pathlib import Path
 import sqlite3
 import tempfile
+import sys
+import uuid
 import unittest
 from unittest import mock
 import quota_reader
 import quota_policy
 import quota_wait
 import learning
+import monitor_config
+import native_goal_reader
 import launch_monitor
 import staged_workflow
 
@@ -124,9 +128,11 @@ class ObserverTests(unittest.TestCase):
         root.withdraw()
         try:
             real_append = m.append_sample
-            with mock.patch.object(m, 'read_goals', return_value=(rows, None)) as reader, \
+            with mock.patch.object(m, 'WAIT_FILE', self.path.parent / 'waits.json'), \
+                 mock.patch.object(m, 'read_goals', return_value=(rows, None)) as reader, \
                  mock.patch.object(m, 'read_titles', return_value={'first': 'One', 'second': 'Two'}), \
                  mock.patch.object(m.Monitor, 'check_quota'), \
+                 mock.patch.object(m.Monitor, 'check_native_fallback'), \
                  mock.patch.object(m, 'append_sample', side_effect=lambda sample: real_append(sample, self.path.parent)):
                 window = m.Monitor(root, 'first')
                 window.selection.set(next(label for label, tid in window.choices.items() if tid == 'second'))
@@ -220,6 +226,9 @@ class ObserverTests(unittest.TestCase):
         self.assertEqual(waits[0]['next_check'], 860)
         self.assertTrue(waits[0]['observe_only'])
         self.assertEqual(quota_policy.recovery_decision(waits[0], {}, {}, 100), 'no-action')
+        self.assertIsNone(quota_wait.reconcile_native_status(waits, [{**row, 'status':'complete'}])[0]['next_check'])
+        self.assertIsNone(quota_wait.reconcile_native_status(waits, [])[0]['next_check'])
+        self.assertEqual(quota_wait.reconcile_native_status(waits, [row])[0]['next_check'], 860)
         self.assertEqual(quota_wait.observe_quota_waits(waits, [row], {'t': 'a'}, quota, 101), waits)
         later = quota_wait.reconcile_observed_waits(waits, {**quota, 'sampled_at': 861, 'ordinary_usage_allowed': True}, 861)
         self.assertIsNone(later[0]['next_check'])
@@ -240,6 +249,7 @@ class ObserverTests(unittest.TestCase):
                  mock.patch.object(m, 'read_titles', return_value={'t': 'Example'}), \
                  mock.patch.object(m, 'read_thread_accounts', return_value={'t': 'a'}), \
                  mock.patch.object(m.Monitor, 'check_quota'), \
+                 mock.patch.object(m.Monitor, 'check_native_fallback'), \
                  mock.patch.object(m, 'append_sample', side_effect=lambda x: real_append(x, self.path.parent)), \
                  mock.patch.object(m, 'write_terminal_packet', side_effect=lambda x: real_packet(x, self.path.parent)), \
                  mock.patch.object(m.time, 'time', return_value=100):
@@ -251,6 +261,11 @@ class ObserverTests(unittest.TestCase):
                 saved = quota_wait.load_waits(m.WAIT_FILE)
                 self.assertEqual(saved[0]['goal_id'], 'g')
                 self.assertTrue(saved[0]['observe_only'])
+                window.current = None
+                window.thread.set('')
+                window.quota_next = 0
+                window.update_quota_waits([row], {'t': 'a'}, None)
+                self.assertEqual(window.quota_next, 560)
                 root.after_cancel(window.timer)
         finally:
             root.destroy()
@@ -290,6 +305,98 @@ class ObserverTests(unittest.TestCase):
         with self.assertRaises(OSError):
             m.append_sample(row, self.path.parent)
         self.assertEqual(path.read_text(encoding='utf8'), '{broken')
+
+    def test_persisted_future_wait_does_not_check_early_on_restart(self):
+        wait = dict(thread_id='t', goal_id='g', account_key='a', reason='quota',
+                    opt_in=True, observe_only=True, wait_started=20, next_check=560)
+        wait_file = self.path.parent / 'restart-waits.json'
+        quota_wait.save_waits(wait_file, [wait])
+        row = dict(thread_id='t', goal_id='g', status='usageLimited', eligible=True,
+                   token_budget=None, tokens_used=5, time_used_seconds=1,
+                   created_at_ms=1000, updated_at_ms=1000)
+        root = m.tk.Tk(); root.withdraw(); real_append=m.append_sample; real_packet=m.write_terminal_packet
+        try:
+            with mock.patch.object(m, 'WAIT_FILE', wait_file), \
+                 mock.patch.object(m, 'read_goals', return_value=([row], None)), \
+                 mock.patch.object(m, 'read_titles', return_value={}), \
+                 mock.patch.object(m, 'read_thread_accounts', return_value={'t':'a'}), \
+                 mock.patch.object(m.threading, 'Thread') as worker, \
+                 mock.patch.object(m, 'append_sample', side_effect=lambda x: real_append(x, self.path.parent)), \
+                 mock.patch.object(m, 'write_terminal_packet', side_effect=lambda x: real_packet(x, self.path.parent)), \
+                 mock.patch.object(m.time, 'time', return_value=100):
+                window = m.Monitor(root)
+                self.assertEqual(window.quota_next, 560)
+                worker.assert_not_called()
+                root.after_cancel(window.timer)
+        finally:
+            root.destroy()
+
+    def test_new_marked_goal_attaches_to_existing_observer_once(self):
+        base = dict(thread_id='old', goal_id='old-goal', status='active', eligible=True,
+                    token_budget=None, tokens_used=5, time_used_seconds=1,
+                    created_at_ms=1000, updated_at_ms=1000)
+        new = dict(base, thread_id='new', goal_id='new-goal')
+        root = m.tk.Tk(); root.withdraw(); real_append=m.append_sample
+        try:
+            with mock.patch.object(m, 'WAIT_FILE', self.path.parent / 'waits.json'), \
+                 mock.patch.object(m, 'read_goals', return_value=([base], None)) as reader, \
+                 mock.patch.object(m, 'read_titles', return_value={}), \
+                 mock.patch.object(m.Monitor, 'check_quota'), \
+                 mock.patch.object(m.Monitor, 'check_native_fallback'), \
+                 mock.patch.object(m, 'append_sample', side_effect=lambda x: real_append(x, self.path.parent)):
+                window=m.Monitor(root, 'old')
+                reader.return_value=([base, new], None)
+                window.poll()
+                self.assertEqual(window.current, 'new')
+                self.assertIn('new', window.selection.get())
+                window.thread.set('old'); window.attach()
+                self.assertEqual(window.current, 'old')
+                window.poll()
+                self.assertEqual(window.current, 'old')
+                reader.return_value = ([base, new, dict(base, thread_id='third', goal_id='g3'), dict(base, thread_id='fourth', goal_id='g4')], None)
+                window.poll()
+                self.assertEqual(window.current, 'old')
+                self.assertIn('Multiple new marked goals', window.message.get())
+                root.after_cancel(window.timer)
+        finally:
+            root.destroy()
+
+    @unittest.skipUnless(sys.platform == 'win32', 'Windows mutex')
+    def test_windows_mutex_reports_existing_instance(self):
+        name = 'Local\\LoopMonitor-test-' + uuid.uuid4().hex
+        kernel, first, exists1 = m.create_windows_mutex(name)
+        kernel2, second, exists2 = m.create_windows_mutex(name)
+        try:
+            self.assertFalse(exists1)
+            self.assertTrue(exists2)
+        finally:
+            kernel2.CloseHandle(second)
+            kernel.CloseHandle(first)
+
+    def test_monitor_settings_are_bounded_and_optional(self):
+        self.assertEqual(monitor_config.read_config({})['fallback_seconds'], 900)
+        c = monitor_config.read_config({'LOOP_MONITOR_WARN_PERCENT':'85', 'LOOP_MONITOR_HOLD_PERCENT':'94',
+                                        'LOOP_MONITOR_RESET_GRACE_SECONDS':'120', 'LOOP_MONITOR_UNKNOWN_CHECK_SECONDS':'3600'})
+        self.assertEqual((c['warn_percent'], c['hold_percent'], c['grace_seconds'], c['fallback_seconds']), (85, 94, 120, 3600))
+        c = monitor_config.read_config({'LOOP_MONITOR_WARN_PERCENT':'99', 'LOOP_MONITOR_HOLD_PERCENT':'50',
+                                        'LOOP_MONITOR_UNKNOWN_CHECK_SECONDS':'1'})
+        self.assertEqual((c['warn_percent'], c['hold_percent'], c['fallback_seconds']), (90, 95, 900))
+
+    def test_native_fallback_never_invents_identity_or_persists_objective(self):
+        goal = dict(threadId='t', status='active', tokensUsed=20, timeUsedSeconds=3,
+                    updatedAt=100, tokenBudget=None, objective='private text')
+        snapshot = native_goal_reader.normalize_goal(goal, 't', '0.170.0', 101)
+        self.assertEqual(snapshot['updated_at_ms'], 100000)
+        self.assertNotIn('objective', snapshot)
+        self.assertNotIn('goal_id', snapshot)
+        self.assertIsNone(native_goal_reader.normalize_goal(goal, 'wrong', '0.170.0', 101))
+        self.assertIsNone(native_goal_reader.normalize_goal({**goal, 'tokensUsed': None}, 't', '0.170.0', 101))
+
+    def test_native_timestamp_only_churn_does_not_grow_history(self):
+        row, _ = m.observe('thread', self.path, now=1)
+        path = m.append_sample(row, self.path.parent)
+        m.append_sample({**row, 'updated_at_ms': row['updated_at_ms'] + 1000, 'sampled_at': 2}, self.path.parent)
+        self.assertEqual(len(m.load_history(path)), 1)
 
     def test_stale_label_does_not_change_native_status(self):
         self.assertEqual(m.freshness(1000, 122), (121, 'stale timestamp'))

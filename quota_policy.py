@@ -12,7 +12,7 @@ def next_quota_check(windows, now, grace=60, fallback=900):
     return max(w['resets_at'] for w in windows) + grace
 
 
-def recovery_decision(wait, actual, quota, now, max_age=900):
+def recovery_decision(wait, actual, quota, now, max_age=900, hold_percent=95):
     """Fail closed on ambiguity; only an explicit quota hold can become eligible."""
     if wait.get('observe_only') is True or wait.get('opt_in') is not True or wait.get('reason') != 'quota':
         return 'no-action'
@@ -48,6 +48,6 @@ def recovery_decision(wait, actual, quota, now, max_age=900):
     windows = quota.get('windows')
     if not windows or any(not isinstance(w.get('used_percent'), (int, float)) for w in windows):
         return 'check-quota'
-    if any(w['used_percent'] >= 95 for w in windows):
+    if any(w['used_percent'] >= hold_percent for w in windows):
         return 'wait-quota'
     return 'qualified-control-required'

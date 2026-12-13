@@ -55,7 +55,7 @@ def due_accounts(waits, now=None):
                    and w['next_check'] <= now})
 
 
-def observe_quota_waits(waits, rows, accounts, quota, now):
+def observe_quota_waits(waits, rows, accounts, quota, now, grace=60, fallback=900):
     """Track explicit marked goals only when native status and quota reason agree.
 
     Entries cannot authorize recovery: model applicability and other holds remain unknown.
@@ -82,12 +82,12 @@ def observe_quota_waits(waits, rows, accounts, quota, now):
                      'wait_started': now}
             result.append(found)
         if quota['sampled_at'] > found.get('last_verified', 0):
-            found.update(schedule_wait(found, quota.get('windows') or [], now))
+            found.update(schedule_wait(found, quota.get('windows') or [], now, grace=grace, fallback=fallback))
             found['observation_state'] = 'waiting'
     return result
 
 
-def reconcile_observed_waits(waits, quota, now):
+def reconcile_observed_waits(waits, quota, now, grace=60, fallback=900):
     """On fresh account read, update observation only; never authorize recovery."""
     if not quota or not isinstance(quota.get('sampled_at'), (int, float)):
         return waits
@@ -100,9 +100,24 @@ def reconcile_observed_waits(waits, quota, now):
             w.update(last_verified=quota['sampled_at'], next_check=None,
                      observation_state='account-available-model-and-control-unverified')
         elif quota.get('reached_type') == 'rate_limit_reached' and quota.get('spend_control_reached') is False:
-            w.update(schedule_wait(w, quota.get('windows') or [], now))
+            w.update(schedule_wait(w, quota.get('windows') or [], now, grace=grace, fallback=fallback))
             w['observation_state'] = 'waiting'
         else:
             w.update(last_verified=quota['sampled_at'], next_check=None,
                      observation_state='other-or-unknown-hold-manual-review')
+    return result
+
+
+def reconcile_native_status(waits, rows):
+    """Stop observation timers when the bound native goal is no longer usage-limited."""
+    result = [dict(w) for w in waits]
+    for w in result:
+        if w.get('observe_only') is not True:
+            continue
+        row = next((r for r in rows if r.get('thread_id') == w.get('thread_id')
+                    and r.get('goal_id') == w.get('goal_id')), None)
+        if row is None:
+            w.update(next_check=None, observation_state='goal-unavailable-manual-review')
+        elif row.get('status') not in ('usageLimited', 'usage_limited'):
+            w.update(next_check=None, observation_state='native-state-changed-manual-review')
     return result

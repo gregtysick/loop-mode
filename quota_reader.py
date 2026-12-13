@@ -53,9 +53,15 @@ def read_local_quota(timeout=12):
         return None
     finally:
         if proc:
-            proc.terminate()
-            try: proc.wait(timeout=2)
-            except subprocess.TimeoutExpired: proc.kill(); proc.wait()
+            try:
+                if proc.stdin: proc.stdin.close()
+                proc.wait(timeout=2)
+            except (OSError, subprocess.TimeoutExpired):
+                proc.terminate()
+                try: proc.wait(timeout=2)
+                except subprocess.TimeoutExpired: proc.kill(); proc.wait()
+            finally:
+                if proc.stdout: proc.stdout.close()
 
 
 def quota_message(data, now=None, warn=90, thread_account=None):
