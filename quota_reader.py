@@ -7,6 +7,7 @@ import queue
 import subprocess
 import threading
 import time
+import quota_policy
 
 
 def read_local_quota(timeout=12):
@@ -74,18 +75,20 @@ def quota_message(data, now=None, warn=90, thread_account=None):
     if not data:
         return 'Local account quota unavailable; no automatic pause or resume.'
     now = time.time() if now is None else now
-    if now - data['sampled_at'] > 900:
+    if not quota_policy.valid_number(data.get('sampled_at')) or not 0 <= now - data['sampled_at'] <= 900:
         return 'Local account quota stale; thread/account binding unverified.'
     parts = []
     for window in data['windows']:
         used = window.get('used_percent')
-        label = f"{window['name']}: {used}%" if isinstance(used, (int, float)) else f"{window['name']}: unknown"
+        valid_used = quota_policy.valid_number(used) and 0 <= used <= 100
+        label = f"{window['name']}: {used}%" if valid_used else f"{window['name']}: unknown"
         reset = window.get('resets_at')
-        if isinstance(reset, (int, float)) and reset > 0:
-            label += ' resets ' + time.strftime('%Y-%m-%d %H:%M', time.localtime(reset))
+        if quota_policy.valid_number(reset) and reset > 0:
+            try: label += ' resets ' + time.strftime('%Y-%m-%d %H:%M', time.localtime(reset))
+            except (OSError, OverflowError, ValueError): pass
         parts.append(label)
     usage = ', '.join(parts) if parts else 'windows unknown'
-    warning = ' • warning' if any(isinstance(w.get('used_percent'), (int, float)) and w['used_percent'] >= warn for w in data['windows']) else ''
+    warning = ' • warning' if any(quota_policy.valid_number(w.get('used_percent')) and 0 <= w['used_percent'] <= 100 and w['used_percent'] >= warn for w in data['windows']) else ''
     allowed = data.get('ordinary_usage_allowed')
     availability = 'allowed' if allowed is True else 'unavailable' if allowed is False else 'unknown'
     key = data.get('account_key')

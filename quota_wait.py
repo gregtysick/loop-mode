@@ -30,6 +30,17 @@ def load_waits(path):
         if (data.get('version') != 1 or not isinstance(data.get('waits'), list)
                 or not all(isinstance(w, dict) for w in data['waits'])):
             return None
+        for item in data['waits']:
+            for key in ('next_check', 'last_verified', 'wait_started', 'last_error'):
+                if key in item and not (key == 'next_check' and item[key] is None) and not quota_policy.valid_number(item[key]):
+                    return None
+            if 'connection_errors' in item and (not isinstance(item['connection_errors'], int)
+                    or isinstance(item['connection_errors'], bool) or item['connection_errors'] < 0):
+                return None
+            if item.get('observe_only') is True and (not quota_policy.valid_number(item.get('wait_started')) or any(
+                    not isinstance(item.get(key), str) or not item[key]
+                    for key in ('thread_id', 'goal_id', 'account_key'))):
+                return None
         return data['waits']
     except (OSError, ValueError, AttributeError):
         return None
@@ -51,7 +62,7 @@ def schedule_wait(wait, windows, now, error=False, grace=60, fallback=900):
 def due_accounts(waits, now=None):
     now = time.time() if now is None else now
     return sorted({w['account_key'] for w in waits if w.get('opt_in') and w.get('reason') == 'quota'
-                   and w.get('account_key') and isinstance(w.get('next_check'), (int, float))
+                   and w.get('account_key') and quota_policy.valid_number(w.get('next_check'))
                    and w['next_check'] <= now})
 
 
@@ -64,7 +75,7 @@ def observe_quota_waits(waits, rows, accounts, quota, now, grace=60, fallback=90
     if (not quota or quota.get('ordinary_usage_allowed') is not False
             or quota.get('reached_type') != 'rate_limit_reached'
             or quota.get('spend_control_reached') is not False
-            or not quota.get('account_key') or not isinstance(quota.get('sampled_at'), (int, float))
+            or not quota.get('account_key') or not quota_policy.valid_number(quota.get('sampled_at'))
             or not 0 <= now-quota['sampled_at'] <= 900):
         return waits
     result = [dict(w) for w in waits]
@@ -89,7 +100,8 @@ def observe_quota_waits(waits, rows, accounts, quota, now, grace=60, fallback=90
 
 def reconcile_observed_waits(waits, quota, now, grace=60, fallback=900):
     """On fresh account read, update observation only; never authorize recovery."""
-    if not quota or not isinstance(quota.get('sampled_at'), (int, float)):
+    if (not quota or not quota_policy.valid_number(quota.get('sampled_at'))
+            or not 0 <= now-quota['sampled_at'] <= 900):
         return waits
     result = [dict(w) for w in waits]
     for w in result:
