@@ -4,6 +4,8 @@ Pure policy only: it does not alter a native goal or claim a host control exists
 """
 import math
 
+MAX_RESET_HORIZON = 32 * 86400
+
 
 def valid_number(value):
     if not isinstance(value, (int, float)) or isinstance(value, bool):
@@ -17,7 +19,7 @@ def valid_number(value):
 def next_quota_check(windows, now, grace=60, fallback=900):
     """Use latest known reset only when every applicable window has a future reset."""
     if not isinstance(windows, list) or not windows or any(not isinstance(w, dict) or not valid_number(w.get('resets_at')) or
-                          w['resets_at'] <= now for w in windows):
+                          w['resets_at'] <= now or w['resets_at'] > now + MAX_RESET_HORIZON for w in windows):
         return now + fallback
     return max(w['resets_at'] for w in windows) + grace
 
@@ -53,6 +55,12 @@ def recovery_decision(wait, actual, quota, now, max_age=900, hold_percent=95):
             or quota.get('model_applicability_verified') is not True
             or quota.get('windows_complete') is not True):
         return 'manual-model-verification'
+    if quota.get('spend_control_reached') is not False:
+        return 'protected-hold'
+    if 'reached_type' not in quota:
+        return 'check-quota'
+    if quota['reached_type'] is not None:
+        return 'wait-quota' if quota['reached_type'] == 'rate_limit_reached' else 'protected-hold'
     if quota.get('ordinary_usage_allowed') is not True:
         return 'wait-quota'
     windows = quota.get('windows')

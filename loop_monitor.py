@@ -246,7 +246,7 @@ class Monitor:
         if self.waits is None:
             return  # Corrupt or unreadable state is never silently replaced.
         now = time.time()
-        updated = quota_wait.reconcile_observed_waits(self.waits, self.quota_data, now, self.config['grace_seconds'], self.config['fallback_seconds'])
+        updated = quota_wait.reconcile_observed_waits(self.waits, self.quota_data, now, self.config['grace_seconds'], self.config['fallback_seconds'], self.config['hold_percent'])
         if not read_error:
             updated = quota_wait.reconcile_native_status(updated, rows)
             updated = quota_wait.observe_quota_waits(updated, rows, accounts, self.quota_data, now, self.config['grace_seconds'], self.config['fallback_seconds'])

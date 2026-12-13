@@ -50,7 +50,7 @@ def read_local_quota(timeout=12):
                 'reached_type': limits.get('rateLimitReachedType'),
                 'spend_control_reached': limits.get('spendControlReached'),
                 'windows': windows, 'sampled_at': time.time(), 'thread_binding': 'unverified'}
-    except (OSError, ValueError, queue.Empty, BrokenPipeError):
+    except (OSError, ValueError, TypeError, AttributeError, OverflowError, queue.Empty, BrokenPipeError):
         return None
     finally:
         if proc:

@@ -51,7 +51,7 @@ def read_goal(thread_id, timeout=12):
         proc.stdin.write('{"jsonrpc":"2.0","method":"initialized"}\n'); proc.stdin.flush()
         return normalize_goal(request(2, 'thread/goal/get', {'threadId':thread_id}).get('goal'),
                               thread_id, version, time.time())
-    except (OSError, ValueError, queue.Empty, BrokenPipeError):
+    except (OSError, ValueError, TypeError, AttributeError, OverflowError, queue.Empty, BrokenPipeError):
         return None
     finally:
         if proc:

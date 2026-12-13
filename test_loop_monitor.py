@@ -172,7 +172,7 @@ class ObserverTests(unittest.TestCase):
         wait = dict(opt_in=True, reason='quota', thread_id='t', goal_id='g',
                     account_binding_verified=True, account_key='acct', model_key='model', contract_hash='hash', token_budget=None, repair_count=1, monitor_imposed=True)
         actual = dict(thread_id='t', goal_id='g', account_binding_verified=True, account_key='acct', model_key='model', contract_hash='hash', token_budget=None, repair_count=1, other_hold=False, owner_pause=False, budget_exhausted=False, status='paused')
-        quota = dict(account_key='acct', model_key='model', model_applicability_verified=True, windows_complete=True, sampled_at=100, ordinary_usage_allowed=True, windows=[{'used_percent': 2}])
+        quota = dict(account_key='acct', model_key='model', model_applicability_verified=True, windows_complete=True, sampled_at=100, ordinary_usage_allowed=True, spend_control_reached=False, reached_type=None, windows=[{'used_percent': 2}])
         self.assertEqual(quota_policy.recovery_decision(wait, actual, quota, 101), 'qualified-control-required')
         self.assertEqual(quota_policy.recovery_decision(wait, {**actual, 'owner_pause': None}, quota, 101), 'protected-hold')
         self.assertEqual(quota_policy.recovery_decision({**wait, 'thread_id': None}, {**actual, 'thread_id': None}, quota, 101), 'identity-mismatch')
@@ -190,6 +190,9 @@ class ObserverTests(unittest.TestCase):
         self.assertEqual(quota_policy.recovery_decision(wait, actual, quota, 2000), 'check-quota')
         self.assertEqual(quota_policy.recovery_decision(wait, actual, None, 101), 'check-quota')
         self.assertEqual(quota_policy.recovery_decision(wait, actual, {**quota, 'account_key': 'wrong'}, 101), 'manual-account-verification')
+        self.assertEqual(quota_policy.recovery_decision(wait, actual, {**quota, 'spend_control_reached':True}, 101), 'protected-hold')
+        self.assertEqual(quota_policy.recovery_decision(wait, actual, {**quota, 'reached_type':'workspace_owner_credits_depleted'}, 101), 'protected-hold')
+        self.assertEqual(quota_policy.recovery_decision(wait, actual, {**quota, 'reached_type':'rate_limit_reached'}, 101), 'wait-quota')
         self.assertEqual(quota_policy.recovery_decision(wait, actual, {**quota, 'model_applicability_verified': False}, 101), 'manual-model-verification')
         self.assertEqual(quota_policy.recovery_decision({**wait, 'monitor_imposed': False}, {**actual, 'status': 'usageLimited'}, quota, 101), 'qualified-control-required')
         self.assertEqual(quota_policy.recovery_decision({**wait, 'monitor_imposed': False}, actual, quota, 101), 'manual-state-verification')
@@ -214,11 +217,18 @@ class ObserverTests(unittest.TestCase):
         self.assertEqual(restored, [one, two])
         self.assertEqual(quota_wait.due_accounts(restored, now=119), [])
         self.assertEqual(quota_wait.due_accounts(restored, now=200), ['acct'])
+        self.assertEqual(quota_wait.due_accounts([one, {**one, 'account_key':17}, {**one, 'opt_in':'yes'}], now=200), ['acct'])
         self.assertEqual(quota_wait.schedule_wait(one, [], 200, error=True)['next_check'], 1100)
         self.assertEqual(quota_wait.schedule_wait({**one, 'connection_errors': 2}, [], 200, error=True)['next_check'], 3800)
-        self.assertEqual(quota_wait.schedule_wait(one, [{'resets_at': 500}, {'resets_at': 800}], 200)['next_check'], 860)
+        self.assertEqual(quota_wait.schedule_wait(one, [{'resets_at': 500, 'used_percent': 100}, {'resets_at': 800, 'used_percent': 99}], 200)['next_check'], 860)
         path.write_text('{bad', encoding='utf8')
         self.assertIsNone(quota_wait.load_waits(path))
+        path.write_text(json.dumps({'version':1,'waits':[{'next_check':1e308}]}), encoding='utf8')
+        self.assertIsNone(quota_wait.load_waits(path, now=100))
+        path.write_text(json.dumps({'version':1,'waits':[{'next_check':100 + quota_policy.MAX_RESET_HORIZON + 3600}]}), encoding='utf8')
+        self.assertIsNotNone(quota_wait.load_waits(path, now=100))
+        path.write_text(json.dumps({'version':1,'waits':[{'wait_started':-1}]}), encoding='utf8')
+        self.assertIsNone(quota_wait.load_waits(path, now=100))
         path.write_text('{\"version\":1,\"waits\":[{\"next_check\":NaN}]}', encoding='utf8')
         self.assertIsNone(quota_wait.load_waits(path))
         path.write_text(json.dumps({'version':1,'waits':[{'observe_only':True,'thread_id':'t','goal_id':'g','account_key':'a','wait_started':None}]}), encoding='utf8')
@@ -230,7 +240,7 @@ class ObserverTests(unittest.TestCase):
         row = dict(thread_id='t', goal_id='g', eligible=True, status='usageLimited')
         quota = dict(account_key='a', sampled_at=100, ordinary_usage_allowed=False,
                      reached_type='rate_limit_reached', spend_control_reached=False,
-                     windows=[dict(resets_at=500), dict(resets_at=800)])
+                     windows=[dict(resets_at=500,used_percent=100), dict(resets_at=800,used_percent=99)])
         self.assertEqual(quota_wait.observe_quota_waits([], [row], {'t': 'wrong'}, quota, 100), [])
         self.assertEqual(quota_wait.observe_quota_waits([], [row], {'t': 'a'}, {**quota, 'spend_control_reached': True}, 100), [])
         waits = quota_wait.observe_quota_waits([], [row], {'t': 'a'}, quota, 100)
@@ -241,9 +251,18 @@ class ObserverTests(unittest.TestCase):
         self.assertIsNone(quota_wait.reconcile_native_status(waits, [])[0]['next_check'])
         self.assertEqual(quota_wait.reconcile_native_status(waits, [row])[0]['next_check'], 860)
         self.assertEqual(quota_wait.observe_quota_waits(waits, [row], {'t': 'a'}, quota, 101), waits)
-        later = quota_wait.reconcile_observed_waits(waits, {**quota, 'sampled_at': 861, 'ordinary_usage_allowed': True}, 861)
+        later = quota_wait.reconcile_observed_waits(waits, {**quota, 'sampled_at': 861, 'ordinary_usage_allowed': True, 'reached_type':None, 'windows':[dict(used_percent=5)]}, 861)
         self.assertIsNone(later[0]['next_check'])
         self.assertIn('unverified', later[0]['observation_state'])
+        still_high = quota_wait.reconcile_observed_waits(waits, {**quota, 'sampled_at':861, 'ordinary_usage_allowed':True, 'reached_type':None}, 861)
+        self.assertEqual(still_high[0]['observation_state'], 'window-availability-unknown-or-high')
+        self.assertGreater(still_high[0]['next_check'], 861)
+        missing = quota_wait.reconcile_observed_waits(waits, {**quota, 'sampled_at':861, 'ordinary_usage_allowed':True, 'reached_type':None, 'windows':[]}, 861)
+        self.assertEqual(missing[0]['next_check'], 1761)
+        spend_hold = quota_wait.reconcile_observed_waits(waits, {**quota, 'sampled_at':861, 'ordinary_usage_allowed':True, 'spend_control_reached':True}, 861)
+        self.assertEqual(spend_hold[0]['observation_state'], 'other-or-unknown-hold-manual-review')
+        lingering = quota_wait.reconcile_observed_waits(waits, {**quota, 'sampled_at':861, 'ordinary_usage_allowed':True}, 861)
+        self.assertEqual(lingering[0]['observation_state'], 'waiting')
 
     def test_window_persists_observed_wait_and_schedules_without_control(self):
         row = dict(thread_id='t', goal_id='g', status='usageLimited', eligible=True,
@@ -546,17 +565,59 @@ class ObserverTests(unittest.TestCase):
                       contract_hash='h', token_budget=None, repair_count=1, other_hold=False, owner_pause=False,
                       budget_exhausted=False, status='paused')
         quota = dict(account_key='a', model_key='m', model_applicability_verified=True, windows_complete=True,
-                     sampled_at=100, ordinary_usage_allowed=True, windows=[dict(used_percent=5)])
+                     sampled_at=100, ordinary_usage_allowed=True, spend_control_reached=False, reached_type=None, windows=[dict(used_percent=5)])
         for value in (float('nan'), float('inf'), -1, 101, True, 10**400):
             self.assertEqual(quota_policy.recovery_decision(wait, actual, {**quota, 'windows':[dict(used_percent=value)]}, 101), 'check-quota')
         self.assertEqual(quota_policy.next_quota_check([dict(resets_at=float('nan'))], 100), 1000)
         self.assertEqual(quota_policy.next_quota_check(['invalid'], 100), 1000)
+        self.assertEqual(quota_policy.next_quota_check([dict(resets_at=10**100)], 100), 1000)
         self.assertEqual(quota_policy.recovery_decision(wait, actual, {**quota, 'windows':['invalid']}, 101), 'check-quota')
         self.assertEqual(quota_policy.recovery_decision({**wait,'account_binding_verified':'yes'}, actual, quota, 101), 'manual-account-verification')
         self.assertEqual(quota_policy.recovery_decision({**wait,'repair_count':True}, {**actual,'repair_count':True}, quota, 101), 'manual-contract-verification')
         observed = [dict(observe_only=True, account_key='a', last_verified=10, next_check=200)]
         self.assertEqual(quota_wait.reconcile_observed_waits(observed, {**quota,'sampled_at':-1000}, 101), observed)
         self.assertEqual(quota_wait.reconcile_observed_waits(observed, {**quota,'sampled_at':102}, 101), observed)
+
+    def test_window_does_not_clear_wait_when_ordinary_allowed_but_window_high(self):
+        root_dir = self.path.parent
+        wait = dict(thread_id='t', goal_id='g', account_key='a', reason='quota', opt_in=True,
+                    observe_only=True, wait_started=50, last_verified=60, next_check=100)
+        state_path = root_dir / 'waits-gui.json'; quota_wait.save_waits(state_path, [wait])
+        row = dict(thread_id='t', goal_id='g', status='usageLimited', eligible=True,
+                   token_budget=None, tokens_used=5, time_used_seconds=1, created_at_ms=1000, updated_at_ms=1000)
+        quota = dict(account_key='a', sampled_at=100, ordinary_usage_allowed=True, reached_type=None,
+                     spend_control_reached=False, windows=[dict(name='primary', used_percent=98, resets_at=500)])
+        root=m.tk.Tk();root.withdraw();real_append=m.append_sample
+        try:
+            with mock.patch.object(m, 'WAIT_FILE', state_path), \
+                 mock.patch.object(m, 'read_goals', return_value=([row], None)), \
+                 mock.patch.object(m, 'read_titles', return_value={}), \
+                 mock.patch.object(m, 'read_thread_accounts', return_value={'t':'a'}), \
+                 mock.patch.object(m.Monitor, 'check_quota'), \
+                 mock.patch.object(m.session_usage, 'read_usage', return_value=None), \
+                 mock.patch.object(m.learning, 'read_events', return_value=[]), \
+                 mock.patch.object(m, 'write_terminal_packet'), \
+                 mock.patch.object(m, 'append_sample', side_effect=lambda x:real_append(x, root_dir)), \
+                 mock.patch.object(m.time, 'time', return_value=100):
+                window=m.Monitor(root, 't');window.quota_data=quota;window.poll()
+                self.assertIn('window-availability-unknown-or-high', window.wait_message.get())
+                self.assertIn('Manual recovery only', window.wait_message.get())
+                self.assertEqual(window.quota_next, 560)
+                root.after_cancel(window.timer)
+        finally:
+            root.destroy()
+
+    def test_malformed_rpc_shapes_fail_closed_without_worker_exception(self):
+        responses = [dict(id=1,result={}), dict(id=2,result={'account':{}}),
+                     dict(id=3,result={'rateLimits':{'primary':'not-an-object'}})]
+        proc=mock.Mock();proc.stdin=io.StringIO()
+        proc.stdout=io.StringIO(''.join(json.dumps(x)+'\n' for x in responses));proc.wait.return_value=0
+        with mock.patch.object(quota_reader.subprocess, 'Popen', return_value=proc):
+            self.assertIsNone(quota_reader.read_local_quota())
+        proc=mock.Mock();proc.stdin=io.StringIO()
+        proc.stdout=io.StringIO(json.dumps(dict(id=1,result={'userAgent':None}))+'\n');proc.wait.return_value=0
+        with mock.patch.object(native_goal_reader.subprocess, 'Popen', return_value=proc):
+            self.assertIsNone(native_goal_reader.read_goal('thread'))
 
     def test_stale_label_does_not_change_native_status(self):
         self.assertEqual(m.freshness(1000, 122), (121, 'stale timestamp'))

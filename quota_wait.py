@@ -24,7 +24,8 @@ def save_waits(path, waits):
         if os.path.exists(tmp): os.unlink(tmp)
 
 
-def load_waits(path):
+def load_waits(path, now=None):
+    now = time.time() if now is None else now
     try:
         data = json.loads(Path(path).read_text(encoding='utf-8'))
         if (data.get('version') != 1 or not isinstance(data.get('waits'), list)
@@ -33,6 +34,10 @@ def load_waits(path):
         for item in data['waits']:
             for key in ('next_check', 'last_verified', 'wait_started', 'last_error'):
                 if key in item and not (key == 'next_check' and item[key] is None) and not quota_policy.valid_number(item[key]):
+                    return None
+            for key in ('next_check', 'last_verified', 'wait_started', 'last_error'):
+                value = item.get(key)
+                if value is not None and (value < 0 or value > now + (quota_policy.MAX_RESET_HORIZON + 3600 if key == 'next_check' else 300)):
                     return None
             if 'connection_errors' in item and (not isinstance(item['connection_errors'], int)
                     or isinstance(item['connection_errors'], bool) or item['connection_errors'] < 0):
@@ -54,6 +59,11 @@ def schedule_wait(wait, windows, now, error=False, grace=60, fallback=900):
         result['next_check'] = now + min(3600, fallback * (2 ** min(attempts-1, 2)))
     else:
         result['connection_errors'] = 0
+        # Missing/invalid utilization means binding windows are not fully known.
+        if (not isinstance(windows, list) or not windows or any(
+                not isinstance(win, dict) or not quota_policy.valid_number(win.get('used_percent'))
+                or not 0 <= win['used_percent'] <= 100 for win in windows)):
+            windows = []
         result['next_check'] = quota_policy.next_quota_check(windows, now, grace, fallback)
         result['last_verified'] = now
     return result
@@ -61,8 +71,8 @@ def schedule_wait(wait, windows, now, error=False, grace=60, fallback=900):
 
 def due_accounts(waits, now=None):
     now = time.time() if now is None else now
-    return sorted({w['account_key'] for w in waits if w.get('opt_in') and w.get('reason') == 'quota'
-                   and w.get('account_key') and quota_policy.valid_number(w.get('next_check'))
+    return sorted({w['account_key'] for w in waits if w.get('opt_in') is True and w.get('reason') == 'quota'
+                   and isinstance(w.get('account_key'), str) and w.get('account_key') and quota_policy.valid_number(w.get('next_check'))
                    and w['next_check'] <= now})
 
 
@@ -98,7 +108,7 @@ def observe_quota_waits(waits, rows, accounts, quota, now, grace=60, fallback=90
     return result
 
 
-def reconcile_observed_waits(waits, quota, now, grace=60, fallback=900):
+def reconcile_observed_waits(waits, quota, now, grace=60, fallback=900, hold_percent=95):
     """On fresh account read, update observation only; never authorize recovery."""
     if (not quota or not quota_policy.valid_number(quota.get('sampled_at'))
             or not 0 <= now-quota['sampled_at'] <= 900):
@@ -108,12 +118,25 @@ def reconcile_observed_waits(waits, quota, now, grace=60, fallback=900):
         if (w.get('observe_only') is not True or w.get('account_key') != quota.get('account_key')
                 or quota['sampled_at'] <= w.get('last_verified', 0)):
             continue
-        if quota.get('ordinary_usage_allowed') is True:
+        windows = quota.get('windows')
+        windows_valid = isinstance(windows, list) and bool(windows) and all(
+            isinstance(win, dict) and quota_policy.valid_number(win.get('used_percent'))
+            and 0 <= win['used_percent'] <= 100 for win in windows)
+        if (quota.get('spend_control_reached') is not False or 'reached_type' not in quota
+                or quota.get('reached_type') not in (None, 'rate_limit_reached')):
+            w.update(last_verified=quota['sampled_at'], next_check=None,
+                     observation_state='other-or-unknown-hold-manual-review')
+        elif quota.get('reached_type') == 'rate_limit_reached':
+            w.update(schedule_wait(w, windows if windows_valid else [], now, grace=grace, fallback=fallback))
+            w['observation_state'] = 'waiting'
+        elif quota.get('ordinary_usage_allowed') is True and windows_valid and all(
+                win['used_percent'] < hold_percent for win in windows):
             w.update(last_verified=quota['sampled_at'], next_check=None,
                      observation_state='account-available-model-and-control-unverified')
-        elif quota.get('reached_type') == 'rate_limit_reached' and quota.get('spend_control_reached') is False:
-            w.update(schedule_wait(w, quota.get('windows') or [], now, grace=grace, fallback=fallback))
-            w['observation_state'] = 'waiting'
+        elif quota.get('ordinary_usage_allowed') is True and (not windows_valid or any(
+                win['used_percent'] >= hold_percent for win in windows)):
+            w.update(schedule_wait(w, windows if windows_valid else [], now, grace=grace, fallback=fallback))
+            w['observation_state'] = 'window-availability-unknown-or-high'
         else:
             w.update(last_verified=quota['sampled_at'], next_check=None,
                      observation_state='other-or-unknown-hold-manual-review')
