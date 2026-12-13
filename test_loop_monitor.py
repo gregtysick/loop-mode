@@ -4,6 +4,13 @@ from pathlib import Path
 import sqlite3
 import tempfile
 import unittest
+from unittest import mock
+import quota_reader
+import quota_policy
+import quota_wait
+import learning
+import launch_monitor
+import staged_workflow
 
 import loop_monitor as m
 
@@ -60,6 +67,229 @@ class ObserverTests(unittest.TestCase):
         with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("UPDATE thread_goals SET objective='ordinary native goal'")
         self.assertFalse(m.read_goals(self.path)[0][0]['eligible'])
+
+    def test_title_inventory_sorts_and_keeps_unknown(self):
+        rows = [dict(thread_id='b-thread', status='blocked'),
+                dict(thread_id='a-thread', status='active')]
+        labels = m.inventory(rows, {'b-thread': 'Real title'})
+        self.assertEqual([tid for _, tid in labels], ['a-thread', 'b-thread'])
+        self.assertIn('Unknown title', labels[0][0])
+        self.assertIn('Real title', labels[1][0])
+        self.assertEqual(m.read_titles(self.path.parent / 'missing'), {})
+        collisions = m.inventory([dict(thread_id='12345678-one', status='active'), dict(thread_id='12345678-two', status='active')], {})
+        self.assertEqual(len(dict(collisions)), 2)
+
+    def test_title_reader_rejects_missing_schema(self):
+        self.assertEqual(m.read_titles(self.path), {})
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute('CREATE TABLE threads (id TEXT, title TEXT)')
+            db.execute('INSERT INTO threads VALUES (?,?)', ('thread', 'A local title'))
+        self.assertEqual(m.read_titles(self.path), {'thread': 'A local title'})
+
+    def test_quota_unknown_warning_and_stale_are_honest(self):
+        data = {'sampled_at': 100, 'windows': [{'name': 'primary', 'used_percent': 91},
+                                              {'name': 'secondary', 'used_percent': None}]}
+        self.assertIn('warning', quota_reader.quota_message(data, now=101))
+        self.assertIn('unknown', quota_reader.quota_message(data, now=101))
+        self.assertIn('unverified', quota_reader.quota_message(data, now=101))
+        self.assertIn('stale', quota_reader.quota_message(data, now=1001))
+        self.assertIn('unavailable', quota_reader.quota_message(None))
+
+    def test_launch_failure_is_nonblocking(self):
+        with mock.patch.object(launch_monitor.Path, 'exists', return_value=True), \
+             mock.patch.object(launch_monitor.subprocess, 'Popen', side_effect=OSError):
+            self.assertFalse(launch_monitor.launch())
+
+    def test_terminal_packet_deduplicates_and_distinguishes_resume_cycles(self):
+        row, _ = m.observe('thread', self.path, now=1)
+        samples = [dict(row), dict(row, status='blocked', sampled_at=2),
+                   dict(row, status='blocked', sampled_at=3)]
+        first = m.write_terminal_packet(samples, self.path.parent)
+        self.assertEqual(first, m.write_terminal_packet(samples, self.path.parent))
+        samples.extend([dict(row, status='active', sampled_at=4),
+                        dict(row, status='blocked', sampled_at=5)])
+        second = m.write_terminal_packet(samples, self.path.parent)
+        self.assertNotEqual(first, second)
+        self.assertIn('no completion inferred', first.read_text())
+        self.assertEqual(len(list(self.path.parent.glob('review-*.txt'))), 2)
+
+    def test_window_switch_and_missing_goal_clear(self):
+        rows = [dict(thread_id='first', goal_id='g1', status='active', eligible=False,
+                     token_budget=None, tokens_used=5, time_used_seconds=1,
+                     created_at_ms=1000, updated_at_ms=1000),
+                dict(thread_id='second', goal_id='g2', status='paused', eligible=False,
+                     token_budget=None, tokens_used=7, time_used_seconds=2,
+                     created_at_ms=1000, updated_at_ms=1000)]
+        root = m.tk.Tk()
+        root.withdraw()
+        try:
+            real_append = m.append_sample
+            with mock.patch.object(m, 'read_goals', return_value=(rows, None)) as reader, \
+                 mock.patch.object(m, 'read_titles', return_value={'first': 'One', 'second': 'Two'}), \
+                 mock.patch.object(m.Monitor, 'check_quota'), \
+                 mock.patch.object(m, 'append_sample', side_effect=lambda sample: real_append(sample, self.path.parent)):
+                window = m.Monitor(root, 'first')
+                window.selection.set(next(label for label, tid in window.choices.items() if tid == 'second'))
+                window.select_thread()
+                self.assertEqual(window.current, 'second')
+                self.assertIn('7 /', window.details.get())
+                reader.return_value = ([rows[0]], None)
+                window.poll()
+                self.assertIn('unavailable', window.details.get())
+                self.assertIn('completion is unknown', window.message.get())
+                root.after_cancel(window.timer)
+        finally:
+            root.destroy()
+
+    def test_preapproval_marker_is_idempotent(self):
+        objective = staged_workflow.prepare_objective('Keep the approved boundaries')
+        self.assertEqual(objective, '[Loop Mode] Keep the approved boundaries')
+        self.assertEqual(staged_workflow.prepare_objective(objective), objective)
+        with self.assertRaises(ValueError):
+            staged_workflow.prepare_objective('  ')
+        with mock.patch.object(launch_monitor, 'launch', return_value=False):
+            self.assertFalse(staged_workflow.launch_observer())
+
+    def test_quota_schedule_uses_latest_reset_or_bounded_fallback(self):
+        self.assertEqual(quota_policy.next_quota_check([{'resets_at': 120}, {'resets_at': 200}], 100), 260)
+        self.assertEqual(quota_policy.next_quota_check([{'resets_at': None}], 100), 1000)
+        self.assertEqual(quota_policy.next_quota_check([{'resets_at': 99}], 100), 1000)
+
+    def test_quota_recovery_fails_closed_for_owner_and_identity_holds(self):
+        wait = dict(opt_in=True, reason='quota', thread_id='t', goal_id='g',
+                    account_binding_verified=True, account_key='acct', model_key='model', contract_hash='hash', token_budget=None, repair_count=1, monitor_imposed=True)
+        actual = dict(thread_id='t', goal_id='g', account_binding_verified=True, account_key='acct', model_key='model', contract_hash='hash', token_budget=None, repair_count=1, other_hold=False, owner_pause=False, budget_exhausted=False, status='paused')
+        quota = dict(account_key='acct', model_key='model', model_applicability_verified=True, windows_complete=True, sampled_at=100, ordinary_usage_allowed=True, windows=[{'used_percent': 2}])
+        self.assertEqual(quota_policy.recovery_decision(wait, actual, quota, 101), 'qualified-control-required')
+        self.assertEqual(quota_policy.recovery_decision(wait, {**actual, 'owner_pause': None}, quota, 101), 'protected-hold')
+        self.assertEqual(quota_policy.recovery_decision({**wait, 'thread_id': None}, {**actual, 'thread_id': None}, quota, 101), 'identity-mismatch')
+        self.assertEqual(quota_policy.recovery_decision({**wait, 'contract_hash': None}, {**actual, 'contract_hash': None}, quota, 101), 'manual-contract-verification')
+        self.assertEqual(quota_policy.recovery_decision({**wait, 'opt_in': 'yes'}, actual, quota, 101), 'no-action')
+        for extra, expected in [({'owner_pause': True}, 'protected-hold'),
+                                ({'budget_exhausted': True}, 'protected-hold'),
+                                ({'goal_id': 'other'}, 'identity-mismatch'),
+                                ({'account_binding_verified': False}, 'manual-account-verification'),
+                                ({'status': 'complete'}, 'no-action'),
+                                ({'contract_hash': 'different'}, 'manual-contract-verification'),
+                                ({'repair_count': 0}, 'manual-contract-verification')]:
+            self.assertEqual(quota_policy.recovery_decision(wait, {**actual, **extra}, quota, 101), expected)
+        self.assertEqual(quota_policy.recovery_decision(wait, actual, {**quota, 'ordinary_usage_allowed': False}, 101), 'wait-quota')
+        self.assertEqual(quota_policy.recovery_decision(wait, actual, quota, 2000), 'check-quota')
+        self.assertEqual(quota_policy.recovery_decision(wait, actual, None, 101), 'check-quota')
+        self.assertEqual(quota_policy.recovery_decision(wait, actual, {**quota, 'account_key': 'wrong'}, 101), 'manual-account-verification')
+        self.assertEqual(quota_policy.recovery_decision(wait, actual, {**quota, 'model_applicability_verified': False}, 101), 'manual-model-verification')
+        self.assertEqual(quota_policy.recovery_decision({**wait, 'monitor_imposed': False}, {**actual, 'status': 'usageLimited'}, quota, 101), 'qualified-control-required')
+        self.assertEqual(quota_policy.recovery_decision({**wait, 'monitor_imposed': False}, actual, quota, 101), 'manual-state-verification')
+
+    def test_account_binding_only_displays_observed_match(self):
+        data = dict(account_key='x', sampled_at=100, windows=[], ordinary_usage_allowed=True)
+        self.assertIn('matches selected thread', quota_reader.quota_message(data, now=101, thread_account='x'))
+        self.assertIn('account mismatch', quota_reader.quota_message(data, now=101, thread_account='y'))
+        self.assertIn('unverified', quota_reader.quota_message(data, now=101))
+        self.assertEqual(m.read_thread_accounts(self.path), {})
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute('CREATE TABLE threads (id TEXT, creator_account_id TEXT)')
+            db.execute('INSERT INTO threads VALUES (?,?)', ('thread', 'private-account'))
+        self.assertEqual(m.read_thread_accounts(self.path), {'thread': m.local_key('private-account')})
+
+    def test_quota_wait_restart_and_coalesced_overdue_checks(self):
+        one = dict(opt_in=True, reason='quota', account_key='acct', thread_id='one', next_check=120)
+        two = {**one, 'thread_id': 'two'}
+        path = self.path.parent / 'waits.json'
+        quota_wait.save_waits(path, [one, two])
+        restored = quota_wait.load_waits(path)
+        self.assertEqual(restored, [one, two])
+        self.assertEqual(quota_wait.due_accounts(restored, now=119), [])
+        self.assertEqual(quota_wait.due_accounts(restored, now=200), ['acct'])
+        self.assertEqual(quota_wait.schedule_wait(one, [], 200, error=True)['next_check'], 1100)
+        self.assertEqual(quota_wait.schedule_wait({**one, 'connection_errors': 2}, [], 200, error=True)['next_check'], 3800)
+        self.assertEqual(quota_wait.schedule_wait(one, [{'resets_at': 500}, {'resets_at': 800}], 200)['next_check'], 860)
+        path.write_text('{bad', encoding='utf8')
+        self.assertIsNone(quota_wait.load_waits(path))
+        path.write_text('{"version":1,"waits":["bad"]}', encoding='utf8')
+        self.assertIsNone(quota_wait.load_waits(path))
+
+    def test_quota_wait_observation_requires_authoritative_matched_evidence(self):
+        row = dict(thread_id='t', goal_id='g', eligible=True, status='usageLimited')
+        quota = dict(account_key='a', sampled_at=100, ordinary_usage_allowed=False,
+                     reached_type='rate_limit_reached', spend_control_reached=False,
+                     windows=[dict(resets_at=500), dict(resets_at=800)])
+        self.assertEqual(quota_wait.observe_quota_waits([], [row], {'t': 'wrong'}, quota, 100), [])
+        self.assertEqual(quota_wait.observe_quota_waits([], [row], {'t': 'a'}, {**quota, 'spend_control_reached': True}, 100), [])
+        waits = quota_wait.observe_quota_waits([], [row], {'t': 'a'}, quota, 100)
+        self.assertEqual(waits[0]['next_check'], 860)
+        self.assertTrue(waits[0]['observe_only'])
+        self.assertEqual(quota_policy.recovery_decision(waits[0], {}, {}, 100), 'no-action')
+        self.assertEqual(quota_wait.observe_quota_waits(waits, [row], {'t': 'a'}, quota, 101), waits)
+        later = quota_wait.reconcile_observed_waits(waits, {**quota, 'sampled_at': 861, 'ordinary_usage_allowed': True}, 861)
+        self.assertIsNone(later[0]['next_check'])
+        self.assertIn('unverified', later[0]['observation_state'])
+
+    def test_window_persists_observed_wait_and_schedules_without_control(self):
+        row = dict(thread_id='t', goal_id='g', status='usageLimited', eligible=True,
+                   token_budget=None, tokens_used=5, time_used_seconds=1,
+                   created_at_ms=1000, updated_at_ms=1000)
+        quota = dict(account_key='a', sampled_at=100, ordinary_usage_allowed=False,
+                     reached_type='rate_limit_reached', spend_control_reached=False,
+                     windows=[dict(name='primary', used_percent=100, resets_at=500)])
+        root = m.tk.Tk(); root.withdraw()
+        real_append, real_packet = m.append_sample, m.write_terminal_packet
+        try:
+            with mock.patch.object(m, 'WAIT_FILE', self.path.parent / 'private-waits.json'), \
+                 mock.patch.object(m, 'read_goals', return_value=([row], None)), \
+                 mock.patch.object(m, 'read_titles', return_value={'t': 'Example'}), \
+                 mock.patch.object(m, 'read_thread_accounts', return_value={'t': 'a'}), \
+                 mock.patch.object(m.Monitor, 'check_quota'), \
+                 mock.patch.object(m, 'append_sample', side_effect=lambda x: real_append(x, self.path.parent)), \
+                 mock.patch.object(m, 'write_terminal_packet', side_effect=lambda x: real_packet(x, self.path.parent)), \
+                 mock.patch.object(m.time, 'time', return_value=100):
+                window = m.Monitor(root, 't')
+                window.quota_data = quota
+                window.poll()
+                self.assertEqual(window.quota_next, 560)
+                self.assertIn('Manual recovery only', window.wait_message.get())
+                saved = quota_wait.load_waits(m.WAIT_FILE)
+                self.assertEqual(saved[0]['goal_id'], 'g')
+                self.assertTrue(saved[0]['observe_only'])
+                root.after_cancel(window.timer)
+        finally:
+            root.destroy()
+
+    def test_staged_activation_preserves_exact_approval_even_if_monitor_fails(self):
+        objective = staged_workflow.prepare_objective('Do the authorized work.')
+        activate = mock.Mock(return_value='native result')
+        result = staged_workflow.activate_approved(objective, objective, activate, launch=lambda: False)
+        self.assertEqual(result, ('native result', False))
+        activate.assert_called_once_with(objective)
+        activate.reset_mock()
+        with self.assertRaises(ValueError):
+            staged_workflow.activate_approved(objective, objective + ' changed', activate, launch=lambda: True)
+        activate.assert_not_called()
+        def failing_launch():
+            raise RuntimeError('observer unavailable')
+        self.assertEqual(staged_workflow.activate_approved(objective, objective, activate, launch=failing_launch), ('native result', False))
+
+    def test_explicit_learning_deduplicates_and_distinguishes_wait_from_retry(self):
+        event = dict(id='one', kind='waiting', timestamp=10, fingerprint='a' * 64, summary='Await receipt')
+        self.assertTrue(learning.append_event(self.path.parent, 'goal', event))
+        self.assertFalse(learning.append_event(self.path.parent, 'goal', event))
+        path = learning.event_path(self.path.parent, 'goal')
+        self.assertIn('Waiting explicitly', learning.assess(learning.read_events(path)))
+        for n in (2, 3):
+            learning.append_event(self.path.parent, 'goal', dict(id=str(n), kind='retry', timestamp=n, fingerprint='a' * 64, summary='Attempt recorded'))
+        self.assertIn('Repeated retry', learning.assess(learning.read_events(path)))
+        self.assertNotIn('private objective', path.read_text())
+        path.write_text('{broken', encoding='utf8')
+        with self.assertRaises(ValueError):
+            learning.append_event(self.path.parent, 'goal', event)
+
+    def test_corrupt_history_is_not_silently_appended(self):
+        row, _ = m.observe('thread', self.path, now=1)
+        path = self.path.parent / ('history-' + m.local_key(row['goal_id']) + '.jsonl')
+        path.write_text('{broken', encoding='utf8')
+        with self.assertRaises(OSError):
+            m.append_sample(row, self.path.parent)
+        self.assertEqual(path.read_text(encoding='utf8'), '{broken')
 
     def test_stale_label_does_not_change_native_status(self):
         self.assertEqual(m.freshness(1000, 122), (121, 'stale timestamp'))
