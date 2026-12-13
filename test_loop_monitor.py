@@ -136,6 +136,7 @@ class ObserverTests(unittest.TestCase):
                  mock.patch.object(m, 'read_titles', return_value={'first': 'One', 'second': 'Two'}), \
                  mock.patch.object(m.Monitor, 'check_quota'), \
                  mock.patch.object(m.session_usage, 'read_usage', return_value=None), \
+                 mock.patch.object(m.learning, 'read_events', return_value=[]), \
                  mock.patch.object(m.Monitor, 'check_native_fallback'), \
                  mock.patch.object(m, 'append_sample', side_effect=lambda sample: real_append(sample, self.path.parent)):
                 window = m.Monitor(root, 'first')
@@ -254,6 +255,7 @@ class ObserverTests(unittest.TestCase):
                  mock.patch.object(m, 'read_thread_accounts', return_value={'t': 'a'}), \
                  mock.patch.object(m.Monitor, 'check_quota'), \
                  mock.patch.object(m.session_usage, 'read_usage', return_value=None), \
+                 mock.patch.object(m.learning, 'read_events', return_value=[]), \
                  mock.patch.object(m.Monitor, 'check_native_fallback'), \
                  mock.patch.object(m, 'append_sample', side_effect=lambda x: real_append(x, self.path.parent)), \
                  mock.patch.object(m, 'write_terminal_packet', side_effect=lambda x: real_packet(x, self.path.parent)), \
@@ -327,6 +329,7 @@ class ObserverTests(unittest.TestCase):
                  mock.patch.object(m, 'read_thread_accounts', return_value={'t':'a'}), \
                  mock.patch.object(m.threading, 'Thread') as worker, \
                  mock.patch.object(m.session_usage, 'read_usage', return_value=None), \
+                 mock.patch.object(m.learning, 'read_events', return_value=[]), \
                  mock.patch.object(m, 'append_sample', side_effect=lambda x: real_append(x, self.path.parent)), \
                  mock.patch.object(m, 'write_terminal_packet', side_effect=lambda x: real_packet(x, self.path.parent)), \
                  mock.patch.object(m.time, 'time', return_value=100):
@@ -349,6 +352,7 @@ class ObserverTests(unittest.TestCase):
                  mock.patch.object(m, 'read_titles', return_value={}), \
                  mock.patch.object(m.Monitor, 'check_quota'), \
                  mock.patch.object(m.session_usage, 'read_usage', return_value=None), \
+                 mock.patch.object(m.learning, 'read_events', return_value=[]), \
                  mock.patch.object(m.Monitor, 'check_native_fallback'), \
                  mock.patch.object(m, 'append_sample', side_effect=lambda x: real_append(x, self.path.parent)):
                 window=m.Monitor(root, 'old')
@@ -417,6 +421,7 @@ class ObserverTests(unittest.TestCase):
                  mock.patch.object(m, 'read_titles', return_value={}), \
                  mock.patch.object(m.Monitor, 'check_quota'), \
                  mock.patch.object(m.session_usage, 'read_usage', return_value=None), \
+                 mock.patch.object(m.learning, 'read_events', return_value=[]), \
                  mock.patch.object(m, 'append_sample', side_effect=lambda x: real_append(x, self.path.parent)):
                 window=m.Monitor(root, 'old')
                 reader.return_value=([base, {**staged, 'status':'active'}], None)
@@ -488,6 +493,45 @@ class ObserverTests(unittest.TestCase):
         bad = {**event, 'payload': {'type': 'token_count', 'info': {'total_token_usage': {'total_tokens': 2}}}}
         log.write_text(json.dumps(event) + '\n' + json.dumps(bad) + '\n', encoding='utf8')
         self.assertIsNone(session_usage.read_usage('thread', self.path, root))
+
+    def test_correction_notice_is_identity_scoped_and_never_auto_resumes(self):
+        events = [dict(kind='resolution', id='one', timestamp=1, fingerprint='a'*64, summary='Reported')]
+        notice = learning.correction_notice(events, 'blocked', True)
+        self.assertIn('Verify the current blocker and all other holds', notice)
+        self.assertIn('no automatic action', notice)
+        self.assertEqual(learning.correction_notice(events, 'paused', True), '')
+        self.assertEqual(learning.correction_notice(events, 'active', True), '')
+        self.assertEqual(learning.correction_notice(events, 'blocked', False), '')
+        self.assertIn('unavailable', learning.correction_notice(None, 'blocked', True))
+        self.assertEqual(learning.correction_notice([], 'blocked', True), '')
+
+    def test_window_correction_notice_is_cleared_for_owner_pause(self):
+        row = dict(thread_id='thread', goal_id='g', status='blocked', eligible=True,
+                   token_budget=None, tokens_used=5, time_used_seconds=1,
+                   created_at_ms=1000, updated_at_ms=1000)
+        events = [dict(id='resolved', kind='resolution', timestamp=1, fingerprint='a'*64, summary='Reported')]
+        root=m.tk.Tk();root.withdraw();real_append=m.append_sample
+        try:
+            with mock.patch.object(m, 'WAIT_FILE', self.path.parent / 'waits.json'), \
+                 mock.patch.object(m, 'read_goals', return_value=([row], None)) as reader, \
+                 mock.patch.object(m, 'read_titles', return_value={}), \
+                 mock.patch.object(m.Monitor, 'check_quota'), \
+                 mock.patch.object(m.session_usage, 'read_usage', return_value=None), \
+                 mock.patch.object(m.learning, 'read_events', return_value=events) as evidence_reader, \
+                 mock.patch.object(m, 'write_terminal_packet'), \
+                 mock.patch.object(m, 'append_sample', side_effect=lambda x:real_append(x, self.path.parent)):
+                window=m.Monitor(root, 'thread')
+                self.assertIn('Correction recorded', window.evidence.get())
+                window.poll();self.assertIn('no automatic action', window.evidence.get())
+                evidence_reader.return_value=[dict(kind='waiting',fingerprint='a'*64)]
+                window.poll();self.assertIn('Waiting explicitly', window.evidence.get())
+                evidence_reader.return_value=[dict(kind='retry',fingerprint='a'*64),dict(kind='retry',fingerprint='a'*64)]
+                window.poll();self.assertIn('Repeated retry', window.evidence.get())
+                reader.return_value=([{**row, 'status':'paused'}], None)
+                window.poll();self.assertNotIn('Correction recorded', window.evidence.get())
+                root.after_cancel(window.timer)
+        finally:
+            root.destroy()
 
     def test_stale_label_does_not_change_native_status(self):
         self.assertEqual(m.freshness(1000, 122), (121, 'stale timestamp'))

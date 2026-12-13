@@ -352,6 +352,14 @@ class Monitor:
             self.session_usage.set(f"Session token event: total {usage['total_tokens']:,}; input {usage['input_tokens']:,}; cached {usage['cached_input_tokens']:,}; cache write {cache_write}; output {usage['output_tokens']:,}; reasoning output {usage['reasoning_output_tokens']:,}; time {usage['event_time'] or 'unknown'}")
         else:
             self.session_usage.set('Session token event: unavailable')
+        if row:
+            events = learning.read_events(learning.event_path(DATA, row['goal_id']))
+            notice = learning.correction_notice(events, row['status'], row['eligible'])
+            if not notice and events and row['status'] == 'blocked' and row['eligible']:
+                notice = learning.assess(events)
+            self.evidence.set(notice or 'Milestones, blockers and repairs: unavailable from native goal adapter')
+        else:
+            self.evidence.set('Milestones, blockers and repairs: unavailable')
         if error or (self.current and not row):
             # Native fallback is read-only and only for an explicit selected thread.
             # A missing row is not completion and can be checked without manufacturing an ID.

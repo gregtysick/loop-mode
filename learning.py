@@ -69,3 +69,15 @@ def assess(events):
     if any(event.get('kind') == 'waiting' for event in events):
         return 'Waiting explicitly recorded; no repeated-retry conclusion.'
     return 'No repeated retry fingerprint recorded.'
+
+
+def correction_notice(events, native_status, opted_in):
+    """Surface a reported correction without claiming it resolved current holds."""
+    if not opted_in or native_status != 'blocked':
+        return ''
+    if events is None:
+        return 'Correction evidence unavailable; no recovery action.'
+    if not any(event.get('kind') == 'resolution' for event in events):
+        return ''
+    return ('Correction recorded for this goal; it may not address the current blocker. Verify the current blocker and all other holds, '
+            'then use native Resume in the same thread if authorized; no automatic action.')
